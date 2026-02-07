@@ -1,0 +1,173 @@
+# install.packages("usethis")
+# install.packages("jsonlite")
+# install.packages("httr")
+# install.packages("pbapply")
+
+## pobranie tokenu z pliku .Renviron
+# usethis::edit_r_environ(scope = "project")
+
+HF_TOKEN <- Sys.getenv("HF_TOKEN")
+API_URL <- "https://router.huggingface.co/hf-inference/models/tabularisai/multilingual-sentiment-analysis"
+
+library(jsonlite)
+library(httr)
+library(pbapply)
+
+downloadArticle <- function(term, lang = "pl") { # 
+  ur <- URLencode(term)
+  data <- paste0("https://", lang, ".wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=true&titles=", ur, "&format=json")
+  
+  req <- fromJSON(data)
+  pages <- req[["query"]][["pages"]]
+  page_id <- names(pages)[1]
+  
+  if (page_id == "-1") {
+    warning(paste("Artykuł '", term, "' (lang=", lang, ") nie został znaleziony.", sep = ""))
+    return(NULL)
+  }
+  
+  article <- pages[[page_id]][["extract"]]
+  
+  if (is.null(article) || nchar(trimws(article)) == 0) {
+    warning(paste("Artykuł '", term, "' (lang=", lang, ") nie zawiera treści.", sep = ""))
+    return(NULL)
+  }
+  
+  return(article)
+}
+
+chunkBySentence <- function(article, max_chars) {
+  sentences <- strsplit(article, "(?<=[.!?])\\s+", perl = TRUE)[[1]]
+  
+  chunks <- c()
+  current_chunk <- ""
+  
+  for (sentence in sentences) {
+    sentence <- trimws(sentence)
+    
+    if (nchar(sentence) > max_chars) {
+      if (nchar(current_chunk) > 0) {
+        chunks <- c(chunks, current_chunk)
+      }
+      chunks <- c(chunks, substr(sentence, 1, max_chars))
+      current_chunk <- ""
+    }
+    else if (nchar(current_chunk) + nchar(sentence) + 1 > max_chars) {
+      chunks <- c(chunks, current_chunk)
+      current_chunk <- sentence
+    } 
+    else {
+      if (nchar(current_chunk) == 0) {
+        current_chunk <- sentence
+      } 
+      else {
+        current_chunk <- paste(current_chunk, sentence, sep = " ")
+      }
+    }
+  }
+  if (nchar(current_chunk) > 0) {
+    chunks <- c(chunks, current_chunk)
+  }
+  
+  return(chunks)
+}
+
+hf_query <- function(inputs, token = HF_TOKEN) {
+  
+  resp <- POST(
+    API_URL,
+    add_headers(
+      Authorization = paste("Bearer", token),
+      `Content-Type` = "application/json"
+    ),
+    body = toJSON(list(inputs = inputs), auto_unbox = TRUE)
+  )
+  
+  raw <- content(resp, as = "text", encoding = "UTF-8")
+  
+  if (!validate(raw)) {
+    cat("Serwer zwrócił nie-JSON:\n", raw, "\n")
+    stop("Błąd formatowania odpowiedzi.")
+  }
+  
+  fromJSON(raw)
+}
+
+log_env <- new.env()
+log_env$logs <- character(0)
+
+log_summary <- function(article_name, lang, final_summary_text) {
+  
+  entry <- paste(
+    "\n--- PODSUMOWANIE SENTYMENTU ---\n",
+    article_name, " (", lang, ") ma sentyment o następujących wartościach: {\n\t",
+    final_summary_text, "\n}\n",
+    sep = ""
+  )
+  
+  log_env$logs <- c(log_env$logs, entry)
+  
+  invisible(NULL)
+}
+
+logs <- function() {
+    cat(log_env$logs, sep = "")
+}
+
+compile <- function(article_name, max_chars_limit = 1200, lang = "pl") {
+  full_text <- downloadArticle(article_name, lang = lang) 
+  
+  if (is.null(full_text)) {
+    cat("Nie udało się pobrać artykułu lub jest on pusty. Zakończono.\n")
+    return(NULL)
+  }
+  
+  text_chunks <- chunkBySentence(full_text, max_chars_limit)
+  
+  if (length(text_chunks) == 0) {
+    cat("Tekst artykułu nie wygenerował żadnych fragmentów do analizy.\n")
+    return(NULL)
+  }
+  
+  results <- pblapply(text_chunks, hf_query, cl = NULL)
+  
+  cat("\n--- Wyniki cząstkowe (dla każdego fragmentu) ---\n")
+  print(results)
+  
+  valid_results <- Filter(function(x) !is.null(x[[1]]), results)
+  
+  all_dfs <- lapply(valid_results, "[[", 1)
+  combined_df <- do.call(rbind, all_dfs)
+  
+  combined_df$score <- as.numeric(combined_df$score)
+  
+  avg_scores <- aggregate(score ~ label, data = combined_df, FUN = mean)
+  
+  
+  # Sortowanie według wielkości wyniku (malejąco)
+  avg_scores <- avg_scores[order(avg_scores$score, decreasing = TRUE), ]
+  
+  summary_strings <- sprintf("%s: %.4f", avg_scores$label, avg_scores$score)
+  final_summary_text <- paste(summary_strings, collapse = "\n\t")
+  
+  cat("\n--- PODSUMOWANIE SENTYMENTU ---\n")
+  cat(paste(article_name, " (", lang, ") ma sentyment o następujących wartościach: {\n\t", final_summary_text, "\n}\n", sep = ""))
+  log_summary(article_name, lang, final_summary_text)
+ 
+  return(results)
+}
+
+
+
+
+# --- JAK TERAZ UŻYWAĆ ---
+
+# 1. Wersja polska (domyślna)
+# Działa jak wcześniej, nie trzeba podawać 'lang = "pl"'
+wyniki_pl <- compile("Rzeź wołyńska")
+
+# 2. Wersja ukraińska
+# Używamy tytułu artykułu po ukraińsku i podajemy 'lang = "uk"'
+wyniki_uk <- compile("Волинська трагедія", lang = "uk")
+
+logs()
